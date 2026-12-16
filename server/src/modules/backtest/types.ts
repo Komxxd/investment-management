@@ -188,6 +188,7 @@ export interface PortfolioBacktestConfig {
   endDate?: string;
   timeframe?: 'hour' | 'day';
   initialCapital?: number;
+  stockCapitals?: Record<string, number>;
   sipAmount?: number;
   frequency?: 'monthly' | 'weekly' | 'daily';
   sipDay?: number;

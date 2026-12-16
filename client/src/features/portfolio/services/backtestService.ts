@@ -151,6 +151,14 @@ export async function runBacktest(request: BacktestRequest): Promise<BacktestRes
   return api.post('/api/backtest/run', { timeframe: 'hour', ...request });
 }
 
+export interface PortfolioBacktestStockInput {
+  id?: string;
+  portfolio_id?: string;
+  symbol: string;
+  quantity?: number;
+  entry_price?: number;
+}
+
 export interface PortfolioBacktestRequest {
   portfolioId: string;
   portfolioName?: string;
@@ -158,12 +166,13 @@ export interface PortfolioBacktestRequest {
   startDate?: string;
   endDate?: string;
   timeframe?: 'hour' | 'day';
-  initialCapital?: number; // for ONE_TIME
+  initialCapital?: number; // for ONE_TIME (total across selected stocks)
+  stockCapitals?: Record<string, number>; // optional per-stock capital overrides for ONE_TIME
   sipAmount?: number;     // for SIP
   frequency?: 'monthly' | 'weekly' | 'daily';
   sipDay?: number;        // day of month (e.g. 5)
   sipTime?: string;       // execution time (e.g. '09:15')
-  stocks?: any[];
+  stocks?: PortfolioBacktestStockInput[];
 }
 
 /**

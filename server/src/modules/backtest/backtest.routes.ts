@@ -353,6 +353,8 @@ router.post('/portfolio/run', optionalAuthMiddleware, async (req: any, res: any)
       timeframe = 'hour',
       initialCapital = 100000,
       initial_capital,
+      stockCapitals,
+      stock_capitals,
       sipAmount = 10000,
       sip_amount,
       frequency = 'monthly',
@@ -389,11 +391,27 @@ router.post('/portfolio/run', optionalAuthMiddleware, async (req: any, res: any)
     const finalTimeframe = finalMode === 'ONE_TIME' ? 'day' : (timeframe === 'day' ? 'day' : 'hour');
     const finalStartDate = start_date || startDate;
     const finalEndDate = end_date || endDate;
-    const finalCapital = Number(initial_capital || initialCapital) || 100000;
+    const finalCapital = Number(initial_capital ?? initialCapital) || 100000;
     const finalSipAmount = Number(sip_amount || sipAmount) || 10000;
     const finalSipDay = Number(sip_day || sipDay) || 5;
     const finalSipTime = sip_time || sipTime || '09:15';
     const finalName = portfolio_name || portfolioName || 'Portfolio';
+
+    const rawStockCapitals = stock_capitals ?? stockCapitals;
+    let normalizedStockCapitals: Record<string, number> | undefined;
+    if (rawStockCapitals && typeof rawStockCapitals === 'object' && !Array.isArray(rawStockCapitals)) {
+      normalizedStockCapitals = {};
+      for (const [rawSym, rawAmt] of Object.entries(rawStockCapitals)) {
+        const sym = String(rawSym).trim().toUpperCase();
+        const amt = Number(rawAmt);
+        if (sym && Number.isFinite(amt) && amt >= 0) {
+          normalizedStockCapitals[sym] = amt;
+        }
+      }
+      if (Object.keys(normalizedStockCapitals).length === 0) {
+        normalizedStockCapitals = undefined;
+      }
+    }
 
     const result = await simulatePortfolio(portfolioStocks, {
       portfolioId: targetPortfolioId,
@@ -403,6 +421,7 @@ router.post('/portfolio/run', optionalAuthMiddleware, async (req: any, res: any)
       endDate: finalEndDate,
       timeframe: finalTimeframe,
       initialCapital: finalCapital,
+      stockCapitals: finalMode === 'ONE_TIME' ? normalizedStockCapitals : undefined,
       sipAmount: finalSipAmount,
       frequency,
       sipDay: finalSipDay,

@@ -108,19 +108,49 @@ export function BacktestConfigModal({
             {portfolioConfig.constituents && portfolioConfig.constituents.length > 0 && (
               <div className="space-y-1.5">
                 <label className="text-secondary block font-medium">Portfolio Constituents</label>
-                <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
-                  {portfolioConfig.constituents.map(c => {
-                    const sym = typeof c === 'string' ? c : c.symbol;
-                    return (
-                      <span
-                        key={sym}
-                        className="px-2.5 py-1 rounded-lg bg-background border border-divider font-mono font-bold text-xs text-primary"
-                      >
-                        {sym}
-                      </span>
-                    );
-                  })}
-                </div>
+                {portfolioConfig.mode !== 'SIP' && portfolioConfig.stockCapitals ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-0.5">
+                    {portfolioConfig.constituents.map(c => {
+                      const sym = typeof c === 'string' ? c : c.symbol;
+                      const upperSym = sym.trim().toUpperCase();
+                      const alloc =
+                        portfolioConfig.stockCapitals?.[upperSym] ??
+                        portfolioConfig.stockCapitals?.[sym] ??
+                        0;
+                      const totalCap = Number(portfolioConfig.initialCapital || 0);
+                      const weightPct = totalCap > 0 ? (alloc / totalCap) * 100 : 0;
+                      return (
+                        <div
+                          key={sym}
+                          className="px-2.5 py-1.5 rounded-lg bg-background border border-divider flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="font-mono font-bold text-primary truncate">{sym}</span>
+                          <span className="font-mono text-secondary shrink-0">
+                            {currencySymbol}
+                            {Number(alloc).toLocaleString()}
+                            <span className="text-[10px] opacity-75 ml-1">
+                              ({weightPct.toFixed(1)}%)
+                            </span>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
+                    {portfolioConfig.constituents.map(c => {
+                      const sym = typeof c === 'string' ? c : c.symbol;
+                      return (
+                        <span
+                          key={sym}
+                          className="px-2.5 py-1 rounded-lg bg-background border border-divider font-mono font-bold text-xs text-primary"
+                        >
+                          {sym}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>

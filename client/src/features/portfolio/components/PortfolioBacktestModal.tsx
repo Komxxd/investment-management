@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -9,11 +9,9 @@ import {
   Clock,
   Coins,
   Repeat,
-  ArrowRight,
   Loader2,
   AlertCircle,
   Tag,
-  CheckCircle2,
   Check,
   Search,
 } from 'lucide-react';
@@ -45,6 +43,39 @@ const EXECUTION_TIMES = [
   { value: '15:15', label: '03:15 PM' },
 ];
 
+const QUICK_EQUAL_SPLIT_TOTALS = [50000, 100000, 250000, 500000];
+const DEFAULT_ONE_TIME_TOTAL = 100000;
+
+/**
+ * Splits a target total equally into integer capital amounts per symbol, assigning remainder to the first stock.
+ */
+function buildEqualCapitalsMap(symbols: string[], total: number): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (symbols.length === 0) return result;
+  const safeTotal = Math.max(0, Math.round(total));
+  const base = Math.floor(safeTotal / symbols.length);
+  const remainder = safeTotal - base * symbols.length;
+  symbols.forEach((sym, idx) => {
+    result[sym] = String(idx === 0 ? base + remainder : base);
+  });
+  return result;
+}
+
+function parseCapitalValue(raw: string | undefined): number {
+  if (!raw) return 0;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object') {
+    const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
+    if (axiosErr.response?.data?.error) return axiosErr.response.data.error;
+    if (axiosErr.message) return axiosErr.message;
+  }
+  return fallback;
+}
+
 export function PortfolioBacktestModal({
   isOpen,
   onClose,
@@ -60,18 +91,7 @@ export function PortfolioBacktestModal({
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Default dates (2 years back to today)
-  const defaultDates = useMemo(() => {
-    const today = new Date();
-    const endStr = today.toISOString().split('T')[0];
-    const twoYearsAgo = new Date();
-    twoYearsAgo.setFullYear(today.getFullYear() - 2);
-    const startStr = twoYearsAgo.toISOString().split('T')[0];
-    return { startStr, endStr };
-  }, []);
-
   // One-time investment inputs
-  const [oneTimeCapital, setOneTimeCapital] = useState<number>(100000);
   const [oneTimeStartDate, setOneTimeStartDate] = useState<string>('');
   const [oneTimeEndDate, setOneTimeEndDate] = useState<string>('');
 
@@ -93,14 +113,39 @@ export function PortfolioBacktestModal({
   }, [portfolioStocks]);
 
   // Selected constituent stocks for backtesting (defaults to all)
-  const [selectedSymbols, setSelectedSymbols] = useState<Set<string>>(() => new Set());
+  const [selectedSymbols, setSelectedSymbols] = useState<Set<string>>(
+    () => new Set(constituentSymbols)
+  );
+  // Explicit per-stock initial capital allocations for One-Time mode
+  const [stockCapitals, setStockCapitals] = useState<Record<string, string>>(() =>
+    buildEqualCapitalsMap(constituentSymbols, DEFAULT_ONE_TIME_TOTAL)
+  );
   const [stockSearchQuery, setStockSearchQuery] = useState<string>('');
 
-  // Initialize all constituent stocks as selected when constituentSymbols change or modal opens
+  // Keep selectedSymbols and stockCapitals initialized if portfolio stocks load asynchronously
   useEffect(() => {
-    if (constituentSymbols.length > 0) {
-      setSelectedSymbols(new Set(constituentSymbols));
-    }
+    if (!isOpen || constituentSymbols.length === 0) return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      setSelectedSymbols((prev) => (prev.size === 0 ? new Set(constituentSymbols) : prev));
+      setStockCapitals((prev) => {
+        const missing = constituentSymbols.filter((sym) => prev[sym] === undefined);
+        if (missing.length === 0) return prev;
+        if (Object.keys(prev).length === 0) {
+          return buildEqualCapitalsMap(constituentSymbols, DEFAULT_ONE_TIME_TOTAL);
+        }
+        const perDefault = Math.floor(DEFAULT_ONE_TIME_TOTAL / Math.max(1, constituentSymbols.length));
+        const next = { ...prev };
+        for (const sym of missing) {
+          next[sym] = String(perDefault);
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [constituentSymbols, isOpen]);
 
   // Toggle selection of a stock symbol
@@ -124,6 +169,24 @@ export function PortfolioBacktestModal({
     setSelectedSymbols(new Set());
   };
 
+  const handleStockCapitalChange = (symbol: string, rawValue: string) => {
+    // Allow clearing field while typing; clamp negative numbers to 0
+    if (rawValue === '') {
+      setStockCapitals((prev) => ({ ...prev, [symbol]: '' }));
+      return;
+    }
+    const parsed = Number(rawValue);
+    if (!Number.isFinite(parsed)) return;
+    setStockCapitals((prev) => ({ ...prev, [symbol]: parsed < 0 ? '0' : rawValue }));
+  };
+
+  const handleDistributeEqually = (targetTotal: number) => {
+    const activeSymbols = constituentSymbols.filter((sym) => selectedSymbols.has(sym));
+    if (activeSymbols.length === 0) return;
+    const equalMap = buildEqualCapitalsMap(activeSymbols, targetTotal);
+    setStockCapitals((prev) => ({ ...prev, ...equalMap }));
+  };
+
   // Filtered symbols by search query
   const filteredDisplaySymbols = useMemo(() => {
     if (!stockSearchQuery.trim()) return constituentSymbols;
@@ -136,9 +199,36 @@ export function PortfolioBacktestModal({
     return portfolioStocks.filter((s) => selectedSymbols.has(s.symbol.trim().toUpperCase()));
   }, [portfolioStocks, selectedSymbols]);
 
+  // Map of numeric initial capital per selected symbol & total sum for One-Time mode
+  const selectedCapitalsMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const sym of constituentSymbols) {
+      if (selectedSymbols.has(sym)) {
+        map[sym] = parseCapitalValue(stockCapitals[sym]);
+      }
+    }
+    return map;
+  }, [constituentSymbols, selectedSymbols, stockCapitals]);
+
+  const totalOneTimeCapital = useMemo(() => {
+    let sum = 0;
+    for (const val of Object.values(selectedCapitalsMap)) {
+      sum += val;
+    }
+    return parseFloat(sum.toFixed(2));
+  }, [selectedCapitalsMap]);
+
+  const fundedStocksCount = useMemo(() => {
+    return Object.values(selectedCapitalsMap).filter((v) => v > 0).length;
+  }, [selectedCapitalsMap]);
+
   const representativeSymbol = useMemo(() => {
+    if (mode === 'ONE_TIME') {
+      const funded = constituentSymbols.find((sym) => (selectedCapitalsMap[sym] || 0) > 0);
+      if (funded) return funded;
+    }
     return targetStocksToBacktest[0]?.symbol || constituentSymbols[0] || 'RELIANCE.NS';
-  }, [targetStocksToBacktest, constituentSymbols]);
+  }, [mode, constituentSymbols, selectedCapitalsMap, targetStocksToBacktest]);
 
   const handleStartDateChange = (val: string) => {
     if (mode === 'SIP') {
@@ -169,10 +259,16 @@ export function PortfolioBacktestModal({
       return;
     }
 
+    if (mode === 'ONE_TIME' && totalOneTimeCapital <= 0) {
+      setError('Please assign an initial capital greater than 0 to at least one selected stock.');
+      return;
+    }
+
     setIsRunning(true);
     setError(null);
 
     try {
+      const effectiveInitialCapital = mode === 'ONE_TIME' ? totalOneTimeCapital : DEFAULT_ONE_TIME_TOTAL;
       const res = await runPortfolioBacktest({
         portfolioId: portfolio.id,
         portfolioName: portfolio.name,
@@ -180,7 +276,8 @@ export function PortfolioBacktestModal({
         startDate: mode === 'SIP' ? sipStartDate : oneTimeStartDate,
         endDate: mode === 'SIP' ? sipEndDate : oneTimeEndDate,
         timeframe: mode === 'ONE_TIME' ? 'day' : 'hour',
-        initialCapital: oneTimeCapital,
+        initialCapital: effectiveInitialCapital,
+        stockCapitals: mode === 'ONE_TIME' ? selectedCapitalsMap : undefined,
         sipAmount,
         frequency: 'monthly',
         sipDay,
@@ -201,7 +298,7 @@ export function PortfolioBacktestModal({
         targetSymbol: portfolio.name,
         action: 'BUY',
         sizingType: 'VALUE',
-        sizingValue: mode === 'SIP' ? sipAmount : oneTimeCapital,
+        sizingValue: mode === 'SIP' ? sipAmount : totalOneTimeCapital,
         enabled: true,
         frequency: 'daily',
         createdAt: new Date().toISOString(),
@@ -216,7 +313,8 @@ export function PortfolioBacktestModal({
         mode,
         portfolioConfig: {
           mode,
-          initialCapital: oneTimeCapital,
+          initialCapital: effectiveInitialCapital,
+          stockCapitals: mode === 'ONE_TIME' ? selectedCapitalsMap : undefined,
           sipAmount,
           sipDay,
           sipTime,
@@ -237,9 +335,9 @@ export function PortfolioBacktestModal({
 
       onClose();
       navigate(`/portfolio/${portfolio.id}/backtest/results`, { state: backtestSession });
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('[Portfolio Backtest Error]:', err);
-      setError(err?.response?.data?.error || err.message || 'Failed to execute portfolio backtest.');
+      setError(getErrorMessage(err, 'Failed to execute portfolio backtest.'));
     } finally {
       setIsRunning(false);
     }
@@ -260,11 +358,14 @@ export function PortfolioBacktestModal({
               </h2>
             </div>
             <p className="text-xs text-secondary truncate">
-              Simulate entire portfolio performance across all constituent assets
+              {mode === 'ONE_TIME'
+                ? 'Assign custom initial capital to each stock for One-Time simulation'
+                : 'Simulate recurring SIP portfolio investments across constituent assets'}
             </p>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
             className="p-1.5 rounded-lg text-secondary hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer shrink-0"
           >
@@ -397,58 +498,51 @@ export function PortfolioBacktestModal({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-3.5">
-                  {/* Lump Sum Investment Capital */}
-                  <div className="space-y-1.5">
-                    <label className="text-[11px] font-semibold text-secondary flex items-center justify-between">
-                      <span>Initial Investment Capital</span>
-                      <span className="font-mono text-primary font-bold">
-                        {currencySymbol}
-                        {oneTimeCapital.toLocaleString()}
-                      </span>
-                    </label>
-                    <div className="relative">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-secondary font-mono font-bold">
-                        {currencySymbol}
-                      </span>
-                      <input
-                        type="number"
-                        min="1000"
-                        step="5000"
-                        value={oneTimeCapital}
-                        onChange={(e) => setOneTimeCapital(Math.max(1000, Number(e.target.value)))}
-                        className="w-full pl-8 pr-3 py-1.5 bg-background border border-divider rounded-xl font-mono text-xs text-primary focus:outline-none focus:border-primary transition-colors"
-                      />
+                <div className="p-3 rounded-xl bg-background border border-divider space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-semibold text-primary">
+                        Total Initial Capital
+                      </div>
+                      <div className="text-[10px] text-secondary">
+                        Sum across {fundedStocksCount}/{selectedSymbols.size} selected stocks
+                      </div>
                     </div>
-                    {/* Quick amount chips */}
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {[50000, 100000, 250000, 500000].map((amt) => (
-                        <button
-                          key={amt}
-                          type="button"
-                          onClick={() => setOneTimeCapital(amt)}
-                          className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-semibold border transition-colors cursor-pointer ${
-                            oneTimeCapital === amt
-                              ? 'bg-primary/10 text-primary border-primary'
-                              : 'bg-background border-divider text-secondary hover:text-primary hover:bg-surface-hover'
-                          }`}
-                        >
-                          {currencySymbol}
-                          {amt.toLocaleString()}
-                        </button>
-                      ))}
+                    <div className="text-base font-mono font-bold text-primary">
+                      {currencySymbol}
+                      {totalOneTimeCapital.toLocaleString()}
                     </div>
+                  </div>
+
+                  {/* Quick Equal Split Preset Helper */}
+                  <div className="pt-2 border-t border-divider/60 flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-secondary mr-1">Split equally:</span>
+                    {QUICK_EQUAL_SPLIT_TOTALS.map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        disabled={selectedSymbols.size === 0}
+                        onClick={() => handleDistributeEqually(amt)}
+                        className="px-2 py-0.5 rounded-lg text-[10px] font-mono font-semibold border border-divider bg-surface hover:bg-surface-hover text-secondary hover:text-primary transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={`Distribute ${currencySymbol}${amt.toLocaleString()} equally across selected stocks`}
+                      >
+                        {currencySymbol}
+                        {amt.toLocaleString()}
+                      </button>
+                    ))}
                   </div>
                 </div>
               )}
 
-              {/* Constituent Assets Selection & Filter */}
+              {/* Constituent Assets Selection & Per-Stock Capital Allocation */}
               <div className="p-3 rounded-xl bg-background border border-divider space-y-2">
                 <div className="flex items-center justify-between gap-2 text-secondary">
                   <span className="font-semibold text-[11px] flex items-center gap-1.5 text-primary">
                     <Tag className="w-3 h-3 text-primary" />
                     <span>
-                      Constituent Stocks ({selectedSymbols.size}/{constituentSymbols.length} Selected)
+                      {mode === 'ONE_TIME'
+                        ? `Stock Capital Allocation (${selectedSymbols.size}/${constituentSymbols.length})`
+                        : `Constituent Stocks (${selectedSymbols.size}/${constituentSymbols.length} Selected)`}
                     </span>
                   </span>
 
@@ -500,35 +594,106 @@ export function PortfolioBacktestModal({
 
                 {constituentSymbols.length > 0 ? (
                   filteredDisplaySymbols.length > 0 ? (
-                    <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto pt-0.5">
-                      {filteredDisplaySymbols.map((symbol) => {
-                        const isSelected = selectedSymbols.has(symbol);
-                        return (
-                          <button
-                            key={symbol}
-                            type="button"
-                            onClick={() => toggleStock(symbol)}
-                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-mono font-semibold border transition-all cursor-pointer shadow-2xs select-none ${
-                              isSelected
-                                ? 'bg-primary text-background border-primary shadow-xs'
-                                : 'bg-surface/50 border-divider text-secondary opacity-60 hover:opacity-100 hover:border-divider-hover'
-                            }`}
-                            title={isSelected ? `Click to exclude ${symbol}` : `Click to include ${symbol}`}
-                          >
-                            <span
-                              className={`w-3 h-3 rounded flex items-center justify-center shrink-0 text-[9px] ${
+                    mode === 'ONE_TIME' ? (
+                      <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5 pt-0.5">
+                        {filteredDisplaySymbols.map((symbol) => {
+                          const isSelected = selectedSymbols.has(symbol);
+                          const numericCap = selectedCapitalsMap[symbol] ?? 0;
+                          const weightPct =
+                            isSelected && totalOneTimeCapital > 0
+                              ? (numericCap / totalOneTimeCapital) * 100
+                              : 0;
+
+                          return (
+                            <div
+                              key={symbol}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border transition-colors ${
                                 isSelected
-                                  ? 'bg-background text-primary'
-                                  : 'border border-divider bg-background/50'
+                                  ? 'bg-surface border-divider'
+                                  : 'bg-surface/40 border-divider/60 opacity-60'
                               }`}
                             >
-                              {isSelected && <Check className="w-2 h-2 stroke-[3]" />}
-                            </span>
-                            <span>{symbol}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                              <button
+                                type="button"
+                                onClick={() => toggleStock(symbol)}
+                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                                title={isSelected ? `Exclude ${symbol}` : `Include ${symbol}`}
+                              >
+                                <span
+                                  className={`w-3.5 h-3.5 rounded flex items-center justify-center shrink-0 transition-colors ${
+                                    isSelected
+                                      ? 'bg-primary text-background'
+                                      : 'border border-divider bg-background'
+                                  }`}
+                                >
+                                  {isSelected && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                                </span>
+                                <span className="text-[11px] font-mono font-bold text-primary truncate">
+                                  {symbol}
+                                </span>
+                              </button>
+
+                              {isSelected ? (
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="text-[10px] font-mono text-secondary tabular-nums w-11 text-right">
+                                    {weightPct.toFixed(1)}%
+                                  </span>
+                                  <div className="relative w-28">
+                                    <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-mono text-secondary pointer-events-none">
+                                      {currencySymbol}
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="1000"
+                                      aria-label={`Initial capital for ${symbol}`}
+                                      value={stockCapitals[symbol] ?? ''}
+                                      onChange={(e) => handleStockCapitalChange(symbol, e.target.value)}
+                                      placeholder="0"
+                                      className="w-full pl-5 pr-2 py-1 rounded-lg bg-background border border-divider font-mono text-[11px] text-right text-primary focus:outline-none focus:border-primary transition-colors"
+                                    />
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-[10px] text-secondary italic shrink-0">
+                                  Excluded
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto pt-0.5">
+                        {filteredDisplaySymbols.map((symbol) => {
+                          const isSelected = selectedSymbols.has(symbol);
+                          return (
+                            <button
+                              key={symbol}
+                              type="button"
+                              onClick={() => toggleStock(symbol)}
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-mono font-semibold border transition-all cursor-pointer shadow-2xs select-none ${
+                                isSelected
+                                  ? 'bg-primary text-background border-primary shadow-xs'
+                                  : 'bg-surface/50 border-divider text-secondary opacity-60 hover:opacity-100 hover:border-divider-hover'
+                              }`}
+                              title={isSelected ? `Click to exclude ${symbol}` : `Click to include ${symbol}`}
+                            >
+                              <span
+                                className={`w-3 h-3 rounded flex items-center justify-center shrink-0 text-[9px] ${
+                                  isSelected
+                                    ? 'bg-background text-primary'
+                                    : 'border border-divider bg-background/50'
+                                }`}
+                              >
+                                {isSelected && <Check className="w-2 h-2 stroke-[3]" />}
+                              </span>
+                              <span>{symbol}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )
                   ) : (
                     <p className="text-[11px] text-secondary italic py-1">
                       No stocks match &quot;{stockSearchQuery}&quot;
@@ -544,6 +709,13 @@ export function PortfolioBacktestModal({
                   <div className="p-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-500 text-[10px] font-medium flex items-center gap-1.5">
                     <AlertCircle className="w-3 h-3 shrink-0" />
                     <span>Select at least 1 stock to run this backtest.</span>
+                  </div>
+                )}
+
+                {mode === 'ONE_TIME' && selectedSymbols.size > 0 && totalOneTimeCapital <= 0 && (
+                  <div className="p-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-500 text-[10px] font-medium flex items-center gap-1.5">
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span>Assign initial capital greater than 0 to at least one stock.</span>
                   </div>
                 )}
               </div>
@@ -594,7 +766,12 @@ export function PortfolioBacktestModal({
           <button
             type="button"
             onClick={handleRunBacktest}
-            disabled={isRunning || portfolioStocks.length === 0 || selectedSymbols.size === 0}
+            disabled={
+              isRunning ||
+              portfolioStocks.length === 0 ||
+              selectedSymbols.size === 0 ||
+              (mode === 'ONE_TIME' && totalOneTimeCapital <= 0)
+            }
             className="px-5 py-2 rounded-xl bg-primary text-background hover:opacity-90 transition-opacity text-xs font-semibold shadow-xs flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isRunning ? (
@@ -620,4 +797,3 @@ export function PortfolioBacktestModal({
     document.body
   );
 }
-

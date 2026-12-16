@@ -95,11 +95,48 @@ export async function simulatePortfolio(
     stockBarByTime.set(sym, bMap);
   }
 
-  // 3. Allocate capital equally across all unique constituent stocks (no weighted allocation)
+  // 3. Determine capital allocation per unique constituent stock.
+  // In ONE_TIME mode, honour explicit per-stock initial capitals when supplied; otherwise split equally.
+  const customStockCapitals = new Map<string, number>();
+  let hasCustomStockCapitals = false;
+  if (mode === 'ONE_TIME' && config.stockCapitals && typeof config.stockCapitals === 'object') {
+    for (const [rawSym, rawAmt] of Object.entries(config.stockCapitals)) {
+      const sym = rawSym.trim().toUpperCase();
+      const amt = Number(rawAmt);
+      if (sym && Number.isFinite(amt) && amt >= 0) {
+        customStockCapitals.set(sym, amt);
+        hasCustomStockCapitals = true;
+      }
+    }
+  }
+
+  let effectiveInitialCapital = initialCapital;
+  const stockCapitalAllocations = new Map<string, number>();
+  if (mode === 'ONE_TIME' && hasCustomStockCapitals) {
+    let customSum = 0;
+    for (const sym of uniqueValidSymbols) {
+      const alloc = parseFloat(Math.max(0, customStockCapitals.get(sym) ?? 0).toFixed(2));
+      stockCapitalAllocations.set(sym, alloc);
+      customSum += alloc;
+    }
+    effectiveInitialCapital = parseFloat(customSum.toFixed(2));
+    if (effectiveInitialCapital <= 0) {
+      throw new Error('Total assigned initial capital across selected stocks must be greater than 0.');
+    }
+  } else {
+    const equalCapital = uniqueValidSymbols.length > 0 ? initialCapital / uniqueValidSymbols.length : 0;
+    for (const sym of uniqueValidSymbols) {
+      stockCapitalAllocations.set(sym, equalCapital);
+    }
+  }
+
   const stockWeights = new Map<string, number>();
-  const eqW = uniqueValidSymbols.length > 0 ? 1 / uniqueValidSymbols.length : 0;
   for (const sym of uniqueValidSymbols) {
-    stockWeights.set(sym, eqW);
+    if (mode === 'ONE_TIME' && effectiveInitialCapital > 0) {
+      stockWeights.set(sym, (stockCapitalAllocations.get(sym) ?? 0) / effectiveInitialCapital);
+    } else {
+      stockWeights.set(sym, uniqueValidSymbols.length > 0 ? 1 / uniqueValidSymbols.length : 0);
+    }
   }
 
   // 4. Build unified chronological timeline of all timestamps
@@ -132,10 +169,15 @@ export async function simulatePortfolio(
   }
 
   // 5. State tracking for simulation
-  let cash = mode === 'ONE_TIME' ? initialCapital : 0;
-  let totalCapitalInvested = mode === 'ONE_TIME' ? initialCapital : 0;
+  let cash = mode === 'ONE_TIME' ? effectiveInitialCapital : 0;
+  let totalCapitalInvested = mode === 'ONE_TIME' ? effectiveInitialCapital : 0;
   const heldPositions = new Map<string, HeldPosition>();
   const lastKnownCandle = new Map<string, any>();
+  const pendingOneTimeSymbols = new Set<string>(
+    mode === 'ONE_TIME'
+      ? uniqueValidSymbols.filter((sym) => (stockCapitalAllocations.get(sym) ?? 0) > 0)
+      : []
+  );
   const trades: BacktestTrade[] = [];
   const equityCurve: DailyEquityPoint[] = [];
   const stocksData: Record<string, DailyEquityPoint[]> = {};
@@ -143,7 +185,7 @@ export async function simulatePortfolio(
     stocksData[sym] = [];
   }
   let initialInvestment: InitialInvestmentInfo | undefined = undefined;
-  let peakEquity = mode === 'ONE_TIME' ? initialCapital : sipAmount;
+  let peakEquity = mode === 'ONE_TIME' ? effectiveInitialCapital : sipAmount;
   let benchmarkInitialVal = 0;
   let sipCount = 0;
 
@@ -214,67 +256,78 @@ export async function simulatePortfolio(
     const stockActionThisBar = new Map<string, { action: string; reason?: string }>();
 
     // =========================================================================
-    // A. ONE_TIME LUMP SUM EXECUTION (on first bar)
+    // A. ONE_TIME LUMP SUM EXECUTION (per-stock assigned capital on first tradable bar)
     // =========================================================================
-    if (mode === 'ONE_TIME' && i === 0) {
-      candleAction = 'Initial Entry';
-      actionReason = 'One-Time Lump Sum Portfolio Entry';
+    if (mode === 'ONE_TIME' && pendingOneTimeSymbols.size > 0) {
       let totalGrossOutlay = 0;
       let totalSharesBought = 0;
 
-      for (const sym of uniqueValidSymbols) {
-        const w = stockWeights.get(sym) || 1 / uniqueValidSymbols.length;
-        const targetAlloc = initialCapital * w;
-        const candle = stockCandleByTime.get(sym)?.get(t) || lastKnownCandle.get(sym);
-        const execPrice = candle ? candle.open : 100;
+      for (const sym of Array.from(pendingOneTimeSymbols)) {
+        const candle = stockCandleByTime.get(sym)?.get(t);
+        if (!candle || candle.open <= 0) {
+          continue;
+        }
 
-        if (execPrice > 0) {
-          const fillQty = Math.floor(targetAlloc / execPrice);
-          if (fillQty > 0) {
-            const cost = parseFloat((fillQty * execPrice).toFixed(2));
-            heldPositions.set(sym, {
-              qty: fillQty,
-              totalCost: cost,
-              avgPrice: execPrice,
-            });
-            cash -= cost;
-            totalGrossOutlay += cost;
-            totalSharesBought += fillQty;
+        pendingOneTimeSymbols.delete(sym);
+        const targetAlloc = stockCapitalAllocations.get(sym) ?? 0;
+        if (targetAlloc <= 0) continue;
 
-            trades.push({
-              id: `trade_${sym}_1`,
-              symbol: sym,
-              action: 'BUY',
-              entryDate: t,
-              entryPrice: execPrice,
-              qty: fillQty,
-              totalCost: cost,
-              status: 'OPEN',
-              entryReason: 'One-Time Initial Allocation',
-            });
+        const execPrice = candle.open;
+        const fillQty = Math.floor(targetAlloc / execPrice);
+        if (fillQty > 0) {
+          const cost = parseFloat((fillQty * execPrice).toFixed(2));
+          heldPositions.set(sym, {
+            qty: fillQty,
+            totalCost: cost,
+            avgPrice: execPrice,
+          });
+          cash -= cost;
+          totalGrossOutlay += cost;
+          totalSharesBought += fillQty;
 
-            stockActionThisBar.set(sym, {
-              action: 'Initial Entry',
-              reason: 'One-Time Initial Allocation',
-            });
-          }
+          trades.push({
+            id: `trade_${sym}_1`,
+            symbol: sym,
+            action: 'BUY',
+            entryDate: t,
+            entryPrice: execPrice,
+            qty: fillQty,
+            totalCost: cost,
+            status: 'OPEN',
+            entryReason: `One-Time Initial Allocation (${targetAlloc.toLocaleString()} assigned)`,
+          });
+
+          stockActionThisBar.set(sym, {
+            action: 'Initial Entry',
+            reason: `One-Time Initial Allocation (${targetAlloc.toLocaleString()} assigned)`,
+          });
         }
       }
 
-      initialInvestment = {
-        date: datePart,
-        time: timePart,
-        action: 'Initial Entry',
-        open: totalGrossOutlay,
-        high: totalGrossOutlay,
-        low: totalGrossOutlay,
-        close: totalGrossOutlay,
-        invested: parseFloat(totalGrossOutlay.toFixed(2)),
-        qty: totalSharesBought,
-        execPrice: parseFloat((totalGrossOutlay / Math.max(1, totalSharesBought)).toFixed(2)),
-        cashRemaining: parseFloat(cash.toFixed(2)),
-        initialCapital,
-      };
+      if (totalSharesBought > 0) {
+        candleAction = 'Initial Entry';
+        actionReason = 'One-Time Lump Sum Portfolio Entry';
+      }
+
+      if (!initialInvestment && (i === 0 || totalSharesBought > 0)) {
+        initialInvestment = {
+          date: datePart,
+          time: timePart,
+          action: 'Initial Entry',
+          open: totalGrossOutlay,
+          high: totalGrossOutlay,
+          low: totalGrossOutlay,
+          close: totalGrossOutlay,
+          invested: parseFloat(totalGrossOutlay.toFixed(2)),
+          qty: totalSharesBought,
+          execPrice:
+            totalSharesBought > 0
+              ? parseFloat((totalGrossOutlay / totalSharesBought).toFixed(2))
+              : 0,
+          cashRemaining: parseFloat(cash.toFixed(2)),
+          initialCapital: effectiveInitialCapital,
+        };
+      }
     }
 
     // =========================================================================
@@ -472,7 +525,7 @@ export async function simulatePortfolio(
         ? parseFloat((((peakEquity - currentEquity) / peakEquity) * 100).toFixed(2))
         : 0;
 
-    // Benchmark comparison (Buy & hold equal baseline)
+    // Benchmark comparison (Buy & hold baseline scaled to initial capital)
     if (benchmarkInitialVal === 0 && aggregateClose > 0) {
       benchmarkInitialVal = aggregateClose;
     }
@@ -480,7 +533,7 @@ export async function simulatePortfolio(
       benchmarkInitialVal > 0 && aggregateClose > 0
         ? parseFloat(
             (
-              ((mode === 'ONE_TIME' ? initialCapital : totalCapitalInvested) / benchmarkInitialVal) *
+              ((mode === 'ONE_TIME' ? effectiveInitialCapital : totalCapitalInvested) / benchmarkInitialVal) *
               aggregateClose
             ).toFixed(2)
           )
@@ -517,8 +570,8 @@ export async function simulatePortfolio(
   // 6. Compute institutional summary metrics
   const simResult: SimulationResult = {
     symbol: `${config.portfolioName || 'Portfolio'} (${mode === 'SIP' ? 'SIP' : 'One-Time'})`,
-    initialCapital: mode === 'SIP' ? totalCapitalInvested : initialCapital,
-    finalEquity: equityCurve.length > 0 ? equityCurve[equityCurve.length - 1].equity : initialCapital,
+    initialCapital: mode === 'SIP' ? totalCapitalInvested : effectiveInitialCapital,
+    finalEquity: equityCurve.length > 0 ? equityCurve[equityCurve.length - 1].equity : effectiveInitialCapital,
     cash,
     holdingsValue: equityCurve.length > 0 ? equityCurve[equityCurve.length - 1].holdingsValue : 0,
     heldQty: equityCurve.length > 0 ? equityCurve[equityCurve.length - 1].heldQty : 0,
@@ -535,7 +588,7 @@ export async function simulatePortfolio(
     symbol: simResult.symbol,
     summary: {
       ...summary,
-      initialCapital: mode === 'SIP' ? totalCapitalInvested : initialCapital,
+      initialCapital: mode === 'SIP' ? totalCapitalInvested : effectiveInitialCapital,
       startDate: cleanDate(summary.startDate),
       endDate: cleanDate(summary.endDate),
     },

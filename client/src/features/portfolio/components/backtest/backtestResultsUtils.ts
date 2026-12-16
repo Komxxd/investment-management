@@ -101,6 +101,7 @@ export interface PortfolioBacktestConfigSummary {
   sipDay?: number | string;
   sipTime?: string;
   initialCapital?: number;
+  stockCapitals?: Record<string, number>;
   constituents?: Array<string | { symbol: string }>;
 }
 
