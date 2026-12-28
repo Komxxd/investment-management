@@ -277,4 +277,4 @@ Both `client/` and `server/` include `vercel.json` configurations:
 
 ---
 
-**Created by Komal Kumari and Krtitika Mishra**
+**Created by Komal Kumari and Krtitika Mishra(https://github.com/itzkritz)**
